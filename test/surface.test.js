@@ -163,7 +163,7 @@ test('password recovery and oauth2 redirect routes', async () => {
     try {
         await storage.set('OXIDAUTH_JWT', jwt)
 
-        const forgot = await client.forgotPassword('user-1')
+        const forgot = await client.forgotPassword('ck-1', 'user-1')
         await client.updatePassword({
             code: 'CODE',
             username: 'ada',
@@ -176,7 +176,7 @@ test('password recovery and oauth2 redirect routes', async () => {
         assert.deepEqual(forgot, { success: true, payload: {} })
         assert.equal(redirect, 'https://idp.test')
         assert.equal(requests[1].headers.Authorization, `Bearer ${jwt}`)
-        assert.deepEqual(requests[1].body, { user_id: 'user-1' })
+        assert.deepEqual(requests[1].body, { client_key: 'ck-1', username: 'user-1' })
         assert.deepEqual(requests[2].body, {
             code: 'CODE',
             username: 'ada',
@@ -206,7 +206,7 @@ test('forgotPassword returns a payloadless success envelope without throwing', a
     try {
         await storage.set('OXIDAUTH_JWT', jwt)
 
-        const result = await client.forgotPassword('user-1')
+        const result = await client.forgotPassword({ client_key: 'ck', username: 'user-1' })
 
         assert.deepEqual(result, { success: true })
     } finally {
@@ -344,6 +344,9 @@ test('entity wrappers cover the full route surface', async () => {
         await client.deletePublicKey('pk1')
         await client.healthcheck()
         await client.livecheck()
+        await client.mintCredential('u1', 'a1', 3600)
+        await client.revokeCredential('u1', 'a1')
+        await client.listAllInvitations({ page: 2, per_page: 50 })
 
         const urls = requests.map((req) => `${req.method} ${req.url}`)
 
@@ -394,6 +397,9 @@ test('entity wrappers cover the full route surface', async () => {
         assert.equal(urls[45], 'DELETE https://auth.test/api/v1/public_keys/pk1')
         assert.equal(urls[46], 'GET https://auth.test/api/v1/__meta/healthcheck')
         assert.equal(urls[47], 'GET https://auth.test/api/v1/__meta/livecheck')
+        assert.equal(urls[48], 'POST https://auth.test/api/v1/users/u1/authorities/a1/credential')
+        assert.equal(urls[49], 'POST https://auth.test/api/v1/users/u1/authorities/a1/credential/revoke')
+        assert.equal(urls[50], 'GET https://auth.test/api/v1/invitations?page=2&per_page=50')
     } finally {
         restore()
     }
@@ -472,12 +478,12 @@ test('recovery raw methods return the full envelope', async () => {
     })
 
     try {
-        const forgot = await client.forgotPasswordRaw('u1')
+        const forgot = await client.forgotPasswordRaw({ client_key: 'ck', username: 'u1' })
         const update = await client.updatePasswordRaw({ code: 'C', username: 'ada' })
         const redirect = await client.oauth2RedirectRaw('client-key', 'ada@example.com')
 
         assert.deepEqual(forgot, { success: true, payload: { ok: true } })
-        assert.deepEqual(requests[0].body, { user_id: 'u1' })
+        assert.deepEqual(requests[0].body, { client_key: 'ck', username: 'u1' })
         assert.deepEqual(requests[1].body, { code: 'C', username: 'ada' })
         assert.deepEqual(redirect, {
             success: true,

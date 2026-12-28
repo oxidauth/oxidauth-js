@@ -172,7 +172,7 @@ test('a warm keyset serves a second login without refetching when caching is ena
     }
 })
 
-test('the default keyset is uncached, matching the Rust client', async () => {
+test('the default keyset is cached for 5 minutes, matching Rust DEFAULT_KEYSET_MAX_AGE', async () => {
     const jwt = await signJwt({ sub: 'user-1' })
     const { client, requests, restore } = setup((req) => {
         if (req.url.endsWith('/api/v1/public_keys')) {
@@ -187,7 +187,7 @@ test('the default keyset is uncached, matching the Rust client', async () => {
         await client.authenticate('client-key', 'ada', 'secret')
 
         const keyRequests = requests.filter((req) => req.url.endsWith('/api/v1/public_keys'))
-        assert.equal(keyRequests.length, 2)
+        assert.equal(keyRequests.length, 1)
     } finally {
         restore()
     }
@@ -201,7 +201,7 @@ test('a stored keyset is ignored when keyset caching is off', async () => {
         }
 
         throw new Error(`unexpected ${req.method} ${req.url}`)
-    })
+    }, { keyset_max_age_secs: 0 })
 
     try {
         await storage.set('OXIDAUTH_JWT', jwt)
@@ -1019,5 +1019,151 @@ test('a keyset parse failure maps to FETCH_PUBLIC_KEYS_ERR', async () => {
         )
     } finally {
         globalThis.fetch = originalFetch
+    }
+})
+
+test('authenticateWithCredential exchanges the credential for a session (#125)', async () => {
+    const jwt = await signJwt({ sub: 'user-1' })
+    const { client, storage, requests, restore } = setup((req) => {
+        if (req.url.endsWith('/api/v1/public_keys')) {
+            return keysEnvelope()
+        }
+
+        if (req.url.endsWith('/api/v1/auth/authenticate')) {
+            return authEnvelope(jwt)
+        }
+
+        return { success: true, payload: {} }
+    })
+
+    try {
+        const result = await client.authenticateWithCredential('client-key', 'machine-jwt')
+
+        assert.equal(result, jwt)
+        assert.deepEqual(requests[1].body, {
+            client_key: 'client-key',
+            params: { credential: 'machine-jwt' },
+        })
+        assert.equal(await storage.get('OXIDAUTH_JWT'), jwt)
+        assert.equal(
+            await storage.get('OXIDAUTH_REFRESH_TOKEN'),
+            '11111111-1111-1111-1111-111111111111',
+        )
+    } finally {
+        restore()
+    }
+})
+
+test('mintCredential rides the ids in path and body and returns the credential', async () => {
+    const jwt = await signJwt({ sub: 'user-1' })
+    const { client, storage, requests, restore } = setup((req) => {
+        if (req.url.endsWith('/api/v1/public_keys')) {
+            return keysEnvelope()
+        }
+
+        return { success: true, payload: { credential: 'machine-jwt' } }
+    })
+
+    try {
+        await storage.set('OXIDAUTH_JWT', jwt)
+
+        const result = await client.mintCredential('u1', 'a1', 3600)
+
+        assert.deepEqual(result, { credential: 'machine-jwt' })
+        assert.equal(requests[1].method, 'POST')
+        assert.equal(requests[1].url, 'https://auth.test/api/v1/users/u1/authorities/a1/credential')
+        assert.deepEqual(requests[1].body, { user_id: 'u1', authority_id: 'a1', expires_in: 3600 })
+    } finally {
+        restore()
+    }
+})
+
+test('revokeCredential posts the revoke route with no body', async () => {
+    const jwt = await signJwt({ sub: 'user-1' })
+    const { client, storage, requests, restore } = setup((req) => {
+        if (req.url.endsWith('/api/v1/public_keys')) {
+            return keysEnvelope()
+        }
+
+        return { success: true, payload: { user_authority: { user_id: 'u1' } } }
+    })
+
+    try {
+        await storage.set('OXIDAUTH_JWT', jwt)
+
+        const result = await client.revokeCredential({ user_id: 'u1', authority_id: 'a1' })
+
+        assert.deepEqual(result, { user_authority: { user_id: 'u1' } })
+        assert.equal(requests[1].method, 'POST')
+        assert.equal(
+            requests[1].url,
+            'https://auth.test/api/v1/users/u1/authorities/a1/credential/revoke',
+        )
+        assert.equal(requests[1].body, undefined)
+    } finally {
+        restore()
+    }
+})
+
+test('listAllInvitations serializes pagination into the query string', async () => {
+    const jwt = await signJwt({ sub: 'user-1' })
+    const { client, storage, requests, restore } = setup((req) => {
+        if (req.url.endsWith('/api/v1/public_keys')) {
+            return keysEnvelope()
+        }
+
+        return {
+            success: true,
+            payload: { invitations: [], pagination: { page: 2, per_page: 50, total_pages: 1 } },
+        }
+    })
+
+    try {
+        await storage.set('OXIDAUTH_JWT', jwt)
+
+        const result = await client.listAllInvitations({ page: 2, per_page: 50 })
+
+        assert.deepEqual(result.pagination, { page: 2, per_page: 50, total_pages: 1 })
+        assert.equal(requests[1].method, 'GET')
+        assert.equal(requests[1].url, 'https://auth.test/api/v1/invitations?page=2&per_page=50')
+        assert.equal(requests[1].body, undefined)
+    } finally {
+        restore()
+    }
+})
+
+test('a rejected token re-fetches the keyset once and retries (#115)', async () => {
+    // The session is signed with the rotated key; the warmed cache only
+    // knows the old one. Verification must re-fetch once and succeed on the
+    // fresh keyset — and the fresh keyset must be what stays cached.
+    const jwt = await signJwt({ sub: 'user-1' }, { privateKey: otherPrivateKey })
+    let keysServed = 0
+
+    const { client, requests, restore } = setup((req) => {
+        if (req.url.endsWith('/api/v1/public_keys')) {
+            keysServed += 1
+
+            return keysServed === 1 ? keysEnvelope() : keysEnvelope([otherPublicPem])
+        }
+
+        if (req.url.endsWith('/api/v1/auth/authenticate')) {
+            return authEnvelope(jwt)
+        }
+
+        return { success: true, payload: {} }
+    })
+
+    try {
+        await client.getPublicKeys()
+
+        const result = await client.authenticate('client-key', 'ada', 'secret')
+
+        assert.equal(result, jwt)
+        assert.equal(keysServed, 2)
+
+        const cached = client._keyset.keys.map((k) => k.public_key)
+        assert.deepEqual(cached, [otherPublicPem])
+    } finally {
+        restore()
     }
 })

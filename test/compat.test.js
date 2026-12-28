@@ -286,7 +286,7 @@ test('wrappers return payloads; raw methods return Rust-exact payload/envelope s
             jwt: 'ej',
             refresh_token: 'et',
         })
-        assert.deepEqual(await client.forgotPasswordRaw('u1'), {
+        assert.deepEqual(await client.forgotPasswordRaw({ client_key: 'ck', username: 'u1' }), {
             success: true,
             payload: { sent: true },
         })

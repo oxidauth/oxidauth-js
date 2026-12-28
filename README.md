@@ -1,6 +1,6 @@
 # OxidAuth JavaScript Client (oxidauth-js)
 
-JavaScript client for the Oxidauth API, aligned with oxidauth **0.11.2**.
+JavaScript client for the Oxidauth API, aligned with oxidauth **0.14.1**.
 
 ## Install
 
@@ -26,7 +26,7 @@ const canRead = await client.can('oxidauth:users:read')
 
 ```js
 new OxidAuthClient(host, {
-    keyset_max_age_secs: 0,     // default 0 (uncached, matching the Rust client); public_keys_ttl_secs is a legacy alias
+    keyset_max_age_secs: 300,   // default 300 (Rust's DEFAULT_KEYSET_MAX_AGE); public_keys_ttl_secs is a legacy alias
     refresh_buffer_secs: 15,    // default 15
     auto_refresh: true,         // default true; arms a timer at exp - refresh buffer
     storage: customStorage,     // defaults to browser LocalStorage
@@ -40,10 +40,13 @@ new OxidAuthClient(host, {
   strict: raw PEM keys only, mirroring the Rust client's `verify_auth_jwt`.
   Session/refresh/recover verification is lenient: raw PEM then base64 PEM,
   mirroring `verify_session_jwt`.
-- Fetches `GET /api/v1/public_keys` on every verification (uncached by default,
-  matching the Rust client); set `keyset_max_age_secs` > 0 to opt into caching.
-  `refresh()` fetches a fresh keyset before the exchange, so a keyset transport
-  failure never spends the single-use refresh token.
+- Caches `GET /api/v1/public_keys` for `keyset_max_age_secs` (default 300,
+  matching Rust's `DEFAULT_KEYSET_MAX_AGE`). On a verification rejection the
+  keyset is re-fetched once and the token re-verified — a cached keyset that
+  predates a rotation never strands the client (Rust issue #115) — and the
+  fresh keyset is cached even when the token still fails. `refresh()` always
+  fetches a fresh keyset before the exchange, so a keyset transport failure
+  never spends the single-use refresh token.
 - Verifies the JWT on auth/refresh/recover; subsequent requests only check `exp`
   against `refresh_buffer_secs`, matching the Rust client's `check_auth_state`.
   On verification failure, `validateToken` refreshes unconditionally (matching
@@ -62,10 +65,12 @@ new OxidAuthClient(host, {
 ## Auth surface
 
 - `authenticate(clientKey, username, password)` → raw JWT
+- `authenticateWithCredential(clientKey, credential)` → raw JWT (machine
+  credential sign-in, #125; posts `{ client_key, params: { credential } }`)
 - `register(clientKey, params)` → `RegisterRes` payload (no session install)
 - `validateTOTP(clientKey, code)` → raw JWT
 - `adoptRefreshToken(refreshToken)` → raw JWT
-- `forgotPassword(paramsOrUserId)` → full response envelope (auth-aware; body `{ user_id }`; the failure path is a payloadless success)
+- `forgotPassword(clientKey, username)` / `forgotPassword({ client_key, username })` → full response envelope (auth-aware; body `{ client_key, username }` — tenant-scoped identity since 0.14.x, never a bare `user_id`; the failure path is a payloadless success)
 - `updatePassword({ code, username, client_key, password, password_conf })`
 - `oauth2Redirect(clientKey, email?)` → redirect URL
 - `refresh()` / `exchangeToken()` → raw JWT
@@ -89,7 +94,7 @@ Additive methods that mirror the Rust client's request plumbing:
 - `exchangeRefreshToken({ refresh_token })` → payload only, no session install
 - `registerRaw({ client_key, params })` → payload only, no session install
   (same as `register`)
-- `forgotPasswordRaw(paramsOrUserId)` (alias of `forgotPassword`),
+- `forgotPasswordRaw(paramsOrClientKey, username?)` (alias of `forgotPassword`),
   `updatePasswordRaw(params)`, `oauth2RedirectRaw(clientKey, email?)` → the
   full response envelope
 
@@ -130,25 +135,26 @@ Rust-shaped object (`{ user_id }`, `{ key }`, `{ permission }`, …).
 
 ## Porting from the Rust client
 
-Return shapes mirror `oxidauth-rs` 0.11.2, with one deliberate superset:
+Return shapes mirror `oxidauth-rs` 0.14.1, with one deliberate superset:
 
 | Rust | JS | Return |
 |---|---|---|
 | `get_jwt() -> String` | `getJwt()` / `fetchValidJWT()` | raw JWT string |
 | `get_jwt_decoded() -> Jwt` | `getJwtDecoded()` / `fetchValidToken()` | verified claims object |
 | `authenticate(...) -> bool` | `authenticate(...)` | raw JWT — truthy on success, so `if await client.authenticate(…)` ports unchanged |
+| `authenticate_with_credential(...) -> bool` | `authenticateWithCredential(...)` | raw JWT (same superset rule) |
 | `validate_totp` / `adopt_refresh_token` / `refresh` `-> bool` | same names (camelCase) | raw JWT (same superset rule) |
 | `logout()` | `logout()` / `clearToken()` / `clearState()` | `undefined` |
 | `can(...) -> CanRes` | `can()` / `checkPermission()` | wire boolean (the api serves `Response<bool>`) |
 | entity wrappers `-> Res` | same names | payload object |
 | `register() -> RegisterRes` | `register()` / `registerRaw()` | payload, no session install |
 | `exchange_refresh_token() -> ExchangeRefreshTokenRes` | `exchangeRefreshToken()` | payload, no session install |
-| `username_password_forgot_password() -> Response<T>` | `forgotPassword()` / `forgotPasswordRaw()` | full envelope — exact match (body `{ user_id }`) |
+| `username_password_forgot_password() -> Response<T>` | `forgotPassword()` / `forgotPasswordRaw()` | full envelope — exact match (body `{ client_key, username }`) |
 | `username_password_update_password() -> Response<T>` | `updatePasswordRaw()` | full envelope — exact match |
 | `oauth2_redirect() -> Response<T>` | `oauth2RedirectRaw()` | full envelope — exact match |
 | `request(...) -> Res` | `request()` / `requestRaw()` | full envelope |
 | `get`/`post`/`put`/`delete` | same names | full envelope |
-| `list_all_*` | same names | payload; params ignored (Rust drops GET payload) |
+| `list_all_*` | same names | payload; params ignored (Rust drops GET payload) — except `list_all_invitations`, where the api reads `Query<Pagination>` and JS serializes `page`/`per_page`/`filters` into the query string |
 | `ClientError { kind, source }` | `OxidAuthError` `.kind` `.reason` `.resource` `.method` `.cause` | Rust `ClientErrorKind` names |
 
 The bool-vs-JWT divergence on session transitions is intentional: the JWT is
@@ -158,19 +164,22 @@ Error arrays join with `, `, matching Rust's `handle_response`.
 
 ## Entity wrappers
 
-All routes from the oxidauth 0.11.2 client are exposed in camelCase:
+All routes from the oxidauth 0.14.1 client are exposed in camelCase:
 
 - users, user roles, user permissions, user authorities
+- credentials (`mintCredential`, `revokeCredential`, #125)
 - authorities
 - roles, role permission grants, role role grants
 - permissions
-- invitations (including accept)
+- invitations (`listAllInvitations` — paginated — plus create/find/delete/accept)
 - settings
 - public keys
 - meta (`healthcheck`, `livecheck`)
 
 List wrappers (`listAllUsers`, `listAllAuthorities`, `listAllRoles`,
-`listAllPermissions`) ignore params, matching Rust's GET payload drop.
+`listAllPermissions`) ignore params, matching Rust's GET payload drop;
+`listAllInvitations` is the exception — its handler reads query pagination, so
+`{ page, per_page, filters }` ride the query string.
 
 Generic escape hatch: `request(method, path, body, { auth })` where `path` is
 relative to `/api/v1`; `request`, `requestRaw`, and the public

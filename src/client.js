@@ -14,7 +14,10 @@ import {
 } from './keyset.js'
 
 const DEFAULT_OPTS = {
-    keyset_max_age_secs: 0,
+    // Rust's DEFAULT_KEYSET_MAX_AGE (oxidauth-rs #115): a cached keyset
+    // stays trusted for 5 minutes; verification re-fetches once on a
+    // rejection, so a rotation never strands a client on stale keys.
+    keyset_max_age_secs: 300,
     refresh_buffer_secs: 15,
     auto_refresh: true,
 }
@@ -309,7 +312,17 @@ export class OxidAuthClient {
 
         const publicKeys = keys ?? (await this.getPublicKeys())
 
-        return await verifyJwtWithKeys(rawJwt, publicKeys, { flexible })
+        try {
+            return await verifyJwtWithKeys(rawJwt, publicKeys, { flexible })
+        } catch (err) {
+            // Rust's verify_with_keyset_retry (#115): the cached keyset may
+            // predate a rotation the token was signed with. Re-fetch once
+            // and retry; the fresh keyset is the server's truth and is
+            // cached even when the token it rejects is about to fail.
+            const fresh = await this._fetchAndCacheKeyset()
+
+            return await verifyJwtWithKeys(rawJwt, fresh, { flexible })
+        }
     }
 
     // Auth-time verification: raw PEM keys only, mirroring the Rust client's
@@ -485,11 +498,24 @@ export class OxidAuthClient {
     }
 
     async authenticate(clientKey, username, password) {
+        return await this._auth(clientKey, { username, password })
+    }
+
+    // Machine-credential sign-in (#125, client-key authority strategy): the
+    // raw credential JWT rides the body once and is exchanged for a session
+    // on the same `POST /auth/authenticate` contract as username/password,
+    // different `params`. The credential is never stored; the session it
+    // buys is.
+    async authenticateWithCredential(clientKey, credential) {
+        return await this._auth(clientKey, { credential })
+    }
+
+    async _auth(clientKey, params) {
         const keys = await this.getPublicKeys()
 
         const envelope = await this._fetchJson('POST', '/api/v1/auth/authenticate', {
             client_key: clientKey,
-            params: { username, password },
+            params,
         })
         const payload = this._unwrap(envelope, 'AUTHENTICATE_ERR')
 
@@ -552,11 +578,20 @@ export class OxidAuthClient {
     // Mirrors Rust's `username_password_forgot_password`: returns the full
     // response envelope. The api's failure path is a payloadless success
     // (failure blinding), so callers must not assume a payload.
-    async forgotPassword(paramsOrUserId) {
-        const userId = normalizeOne(paramsOrUserId, 'user_id', ['id'])
+    async forgotPassword(paramsOrClientKey, username) {
+        const { first: clientKey, second: name } = normalizePair(
+            paramsOrClientKey,
+            username,
+            'client_key',
+            'username',
+        )
 
+        // The identity rides tenant-scoped (`client_key` + `username`),
+        // never a bare `user_id` — the cross-tenant reach the 0.14.x api
+        // closed.
         return await this.requestRaw('POST', '/auth/username_password/forgot_password', {
-            user_id: userId,
+            client_key: clientKey,
+            username: name,
         })
     }
 
@@ -583,8 +618,8 @@ export class OxidAuthClient {
     }
 
     // Raw counterparts that return the full response envelope.
-    async forgotPasswordRaw(paramsOrUserId) {
-        return await this.forgotPassword(paramsOrUserId)
+    async forgotPasswordRaw(paramsOrClientKey, username) {
+        return await this.forgotPassword(paramsOrClientKey, username)
     }
 
     async updatePasswordRaw(params) {
@@ -958,6 +993,48 @@ export class OxidAuthClient {
         )
     }
 
+    // ---- credentials (#125) ------------------------------------------------
+
+    async mintCredential(paramsOrUserId, authorityId, expiresIn) {
+        const { first: userId, second: authority } = normalizePair(
+            paramsOrUserId,
+            authorityId,
+            'user_id',
+            'authority_id',
+        )
+
+        const expires_in =
+            paramsOrUserId && typeof paramsOrUserId === 'object'
+                ? (paramsOrUserId.expires_in ?? paramsOrUserId.expiresIn)
+                : expiresIn
+
+        // The ids ride the URL AND the body; the body is authoritative and a
+        // mismatch is a 400. `expires_in` is REQUIRED — no server default,
+        // no never-expiring credential.
+        return await this._post(
+            `/users/${seg(userId)}/authorities/${seg(authority)}/credential`,
+            { user_id: userId, authority_id: authority, expires_in },
+            { resource: Resource.USER_AUTHORITY, method: 'mint_credential' },
+        )
+    }
+
+    async revokeCredential(paramsOrUserId, authorityId) {
+        const { first: userId, second: authority } = normalizePair(
+            paramsOrUserId,
+            authorityId,
+            'user_id',
+            'authority_id',
+        )
+
+        // No body: the generation bump kills every earlier credential for
+        // the identity at once.
+        return await this._post(
+            `/users/${seg(userId)}/authorities/${seg(authority)}/credential/revoke`,
+            undefined,
+            { resource: Resource.USER_AUTHORITY, method: 'revoke_credential' },
+        )
+    }
+
     // ---- authorities ---------------------------------------------------
 
     async listAllAuthorities(params = {}) {
@@ -1107,6 +1184,14 @@ export class OxidAuthClient {
     }
 
     // ---- invitations ---------------------------------------------------
+
+    async listAllInvitations(params = {}) {
+        // The api reads Query<Pagination> here (0.14.1): page/per_page/filters
+        // ride the query string. Unlike the other list wrappers, params are
+        // NOT dropped — the Rust client's GET payload drop means it never
+        // paginates; JS serializes the query instead.
+        return await this._get('/invitations', params, { resource: Resource.USER, method: 'list_all_invitations' })
+    }
 
     async findInvitation(paramsOrInvitationId) {
         const invitationId = normalizeOne(paramsOrInvitationId, 'invitation_id', ['id'])
