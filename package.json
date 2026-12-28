@@ -1,11 +1,11 @@
 {
   "name": "@oxidauth/oxidauth-js",
-  "version": "0.4.0",
+  "version": "0.14.1",
   "description": "JavaScript client for Oxidauth",
   "main": "index.js",
   "type": "module",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node --test test/*.test.js"
   },
   "repository": {
     "type": "git",
